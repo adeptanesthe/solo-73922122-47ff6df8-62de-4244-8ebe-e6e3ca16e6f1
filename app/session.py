@@ -7,7 +7,9 @@
 - 可按行号标记一段“已打样条带” [top, bottom)。对候选稿逐条带比对：
   * 条带内有网点变色 → 标出首个变色点，拒绝换稿，旧稿及其强制色保留；
   * 所有已打样条带内均无变色 → 接受换稿，候选稿成为当前稿。
-- 每个稿件独立持有一份 ⌈H/32⌉+2 行的误差缓存。
+- 续算在当前稿误差缓存的深拷贝上进行，拒绝时原稿的 out/force/err 完全不动。
+- 只有当前稿持有整图 out、累计 force 与 ⌈H/32⌉+2 行误差缓存；接受新稿后
+  旧稿的这些重型数组立即释放，仅保留可序列化摘要，常驻占用不随旧稿数增长。
 """
 
 from __future__ import annotations
@@ -39,13 +41,41 @@ class Strip:
 @dataclass
 class Revision:
     revision_id: str
-    force: np.ndarray                 # 0 无 / 1 强制黑 / 2 强制白
-    out: np.ndarray                   # 二值结果 0/255
-    err: D.RollingErrorBuffer
+    # 重型数组：只有“当前稿”持有；被新稿取代后立即释放为 None，
+    # 使整图 out/force 与误差缓存 err 的常驻占用不随旧稿数量增长。
+    force: np.ndarray | None              # 0 无 / 1 强制黑 / 2 强制白
+    out: np.ndarray | None                # 二值结果 0/255
+    err: D.RollingErrorBuffer | None
     note: str = ""
     # 本稿相对上一稿的元信息（接受换稿时填写）
     resume_start: int | None = None
     changed_rows: list[int] = field(default_factory=list)
+    # 纯摘要（JSON 可序列化），旧稿释放重型数组后列表仍照常显示
+    force_counts: dict = field(
+        default_factory=lambda: {"black": 0, "white": 0, "total": 0}
+    )
+    buffer_stats: dict | None = None
+
+
+def release_revision_arrays(rev: Revision) -> None:
+    """释放旧稿的整图与误差缓存，只保留可序列化摘要。"""
+
+    rev.force = None
+    rev.out = None
+    rev.err = None
+
+
+def revision_summary(rev: Revision) -> dict:
+    """稿件链列表所需的全部摘要信息（不接触已释放的重型数组）。"""
+
+    return {
+        "revision_id": rev.revision_id,
+        "note": rev.note,
+        "force": dict(rev.force_counts),
+        "resume_start": rev.resume_start,
+        "changed_rows": list(rev.changed_rows),
+        "buffer_stats": dict(rev.buffer_stats) if rev.buffer_stats else None,
+    }
 
 
 @dataclass
@@ -80,6 +110,8 @@ def create_session(gray: np.ndarray) -> Session:
         out=out,
         err=err,
         note="第0稿（无强制色，从头抖动）",
+        force_counts={"black": 0, "white": 0, "total": 0},
+        buffer_stats=err.stats().__dict__,
     )
     sess = Session(
         session_id=sid,
@@ -115,8 +147,14 @@ def apply_force_rect(
     """
 
     h, w = force.shape
-    xa, xb = sorted((max(0, x0), min(w, x1)))
-    ya, yb = sorted((max(0, y0), min(h, y1)))
+    # 先排序再把两端都裁剪到 [0, w]/[0, h]，避免“先夹一个端点再排序”
+    # 让完全越界（如两端均为负）的框选漏过校验并形成负索引切片。
+    xa, xb = sorted((int(x0), int(x1)))
+    ya, yb = sorted((int(y0), int(y1)))
+    xa = max(0, min(w, xa))
+    xb = max(0, min(w, xb))
+    ya = max(0, min(h, ya))
+    yb = max(0, min(h, yb))
     if xa >= xb or ya >= yb:
         raise ValidationError("框选区域为空或越界")
     code = {"black": 1, "white": 2, "clear": 0}.get(mode)
@@ -161,11 +199,13 @@ def evaluate_candidate(
         }
         if not changed_rows:
             result["note"] = "框选内强制色无实际变化，未产生新稿"
-            sess.pending = result
+            # 不覆盖 sess.pending：没有产生新候选，上一次被拒候选的
+            # 差异图与首个变色点仍应可继续查看。
             return result
 
-        # 在当前稿缓存的深拷贝上续算：原缓存保持不动，
-        # 接受则新稿持有工作缓存、旧稿保留自己的缓存；拒绝则直接丢弃拷贝。
+        # 在当前稿缓存的深拷贝上续算：原缓存保持不动，因此拒绝时原稿的
+        # out/force/err 完全不受影响；接受后新稿持有工作缓存，旧稿重型数组
+        # 随即释放（见下）。
         working_err = _clone_buffer(rev.err)
         candidate_out = rev.out.copy()
         start, _ = D.dither_resume(
@@ -207,8 +247,7 @@ def evaluate_candidate(
             result["violations"] = violations
             return result
 
-        # 接受：候选稿成为正式新稿，持有续算后的工作缓存；
-        # 旧稿的缓存从未被改动，继续与自身 force/out 对应。
+        # 接受：候选稿成为正式新稿，持有续算后的工作缓存。
         new_rev = Revision(
             revision_id=uuid.uuid4().hex,
             force=new_force,
@@ -217,8 +256,15 @@ def evaluate_candidate(
             note=f"强制色 {mode} 区域 ({x0},{y0})-({x1},{y1})",
             resume_start=start,
             changed_rows=sorted(changed_rows),
+            force_counts=force_summary(new_force),
+            buffer_stats=working_err.stats().__dict__,
         )
         sess.revisions.append(new_rev)
+        # 只有最新稿需要整图/强制色/误差缓存（预览、下载、下次续算）。
+        # 释放所有旧稿的重型数组，使常驻占用不随旧稿数量增长；
+        # 稿件链摘要（含 buffer_stats）保留在 Revision 上照常展示。
+        for old_rev in sess.revisions[:-1]:
+            release_revision_arrays(old_rev)
         sess.pending = None
         result["accepted"] = True
         result["candidate_revision_id"] = new_rev.revision_id

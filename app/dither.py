@@ -127,19 +127,22 @@ class RollingErrorBuffer:
         return work
 
     def clear_all_after(self, keep_row: int) -> None:
-        """续算前重置：保留 ``keep_row`` 的入流误差，其余行全部清零。
+        """续算前重置：保留逻辑行号 <= keep_row 的检查点入流，只清空其下误差行。
 
-        ``keep_row`` 必须是检查点行。当 keep_row > 0 时，其内容是上一轮
-        由未改动的上方行扩散下来的有效入流，予以保留；keep_row == 0 时
-        图顶没有上方行，入流必须为零，同样清零。其下所有检查点与工作区
-        都将在续算中重建。
+        ``keep_row`` 必须是检查点行。其 pin slot 是本轮续算的入流（来自
+        未改动的上方行），必须保留；**更靠上的检查点同样仍然有效**——
+        “先在图下方改稿、再往上改”的连续续算会回退到更早的检查点复用它们，
+        因此绝不能清零。仅清空严格位于 keep_row 之下的检查点（它们会在本次
+        续算中重建）以及全部 2 行工作区。keep_row == 0 时图顶没有上方行，
+        pin0 入流本应为零，显式清零。
         """
 
         for k in range(self.slots):
             logical = k * BLOCK
-            if logical == keep_row and keep_row != 0:
-                continue
-            self._buf[k].fill(0.0)
+            if logical > keep_row:
+                self._buf[k].fill(0.0)
+        if keep_row == 0:
+            self._buf[0].fill(0.0)
         for slot in (self.slots, self.slots + 1):
             self._buf[slot].fill(0.0)
         self._ws.clear()

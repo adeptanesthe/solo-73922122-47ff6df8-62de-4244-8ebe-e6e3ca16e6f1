@@ -138,17 +138,7 @@ def _session_payload(sess: S.Session) -> dict:
                  "top_line": s.top + 1, "bottom_line": s.bottom, "label": s.label}
                 for i, s in enumerate(sess.strips)
             ],
-            "revisions": [
-                {
-                    "revision_id": r.revision_id,
-                    "note": r.note,
-                    "force": S.force_summary(r.force),
-                    "resume_start": r.resume_start,
-                    "changed_rows": r.changed_rows,
-                    "buffer_stats": r.err.stats().__dict__,
-                }
-                for r in sess.revisions
-            ],
+            "revisions": [S.revision_summary(r) for r in sess.revisions],
             "current_revision_id": rev.revision_id,
             "pending": _pending_payload(sess),
         }

@@ -65,6 +65,10 @@
   .uploader { border:1px dashed var(--line); border-radius:9px; padding:16px; text-align:center; }
   .uploader input { display:none; }
   .uploader label { color:var(--text); margin:0; cursor:pointer; }
+  .steps { margin:6px 0 0; padding-left:18px; }
+  .steps li { margin:6px 0; line-height:1.55; color:var(--muted); font-size:12px; }
+  .steps b { color:var(--text); font-weight:600; }
+  .steps code { font-size:11px; }
 </style>
 </head>
 <body>
@@ -83,6 +87,18 @@
       </div>
       <button class="primary" id="btnSample" style="width:100%;margin-top:9px;">载入内置样图（演示改色波及条带）</button>
       <div id="imgInfo" class="muted" style="margin-top:8px;font-size:12px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>先下后上改色 · 演示步骤</h2>
+      <ol class="steps">
+        <li>点上方 <b>「载入内置样图」</b>（256×256）。</li>
+        <li>先<b>不登记条带</b>：选「强制黑」，在图的最下方（约 0 基 y 238–242、x 118–125，可看拖框时的坐标读数）拖一个小框 → 候选直接换稿，提示<b>续算起点 224</b>。</li>
+        <li>在下面「已打样条带」登记：起始行 <b>33</b>、结束行 <b>40</b>，备注可填“回退带”，点「登记条带」。对应 0 基 <code>[32,40)</code>，位于检查点 32 之后的 31 行回退带内。</li>
+        <li>改选「强制白」，在图中偏上、条带下方（约 0 基 y 44–46、x 110–119）拖框 → 应提示<b>新稿已接受、续算起点 32</b>，条带<b>不被误报</b>。修复前的续算会清空检查点 32 的入流，从而把第 33 行附近实际未变色的条带误报为变色。</li>
+        <li>再在青色条带内部拖一个「强制黑」小框（约 0 基 x 40–59、y 33–38）→ <b>换稿被拒绝</b>，并在第 34 行第 41 列附近标出首个变色点；原稿/强制色/续算缓存保留。切到「被拒候选稿」页签可看全部绿色变色区与每个受影响条带的橙色首个变色十字。</li>
+        <li>回到「二值成稿」页签，或点「下载当前稿黑白 PNG」：预览、下载与下一次续算使用的都是通过检查的这一稿。</li>
+      </ol>
     </div>
 
     <div class="card">
@@ -198,7 +214,7 @@ async function refresh(sess) {
        #${i} ${r.note}<br/>
        强制色：黑 ${r.force.black} / 白 ${r.force.white}
        ${r.resume_start !== null ? `· 续算起点行 ${r.resume_start}（0基）· 改动行 ${r.changed_rows.join(",")}` : "· 全量从头抖动"}
-       <br/>缓存驻留 ${r.buffer_stats.resident_rows}/${r.buffer_stats.capacity} 行
+       ${r.buffer_stats ? `<br/>缓存驻留 ${r.buffer_stats.resident_rows}/${r.buffer_stats.capacity} 行` : ""}
      </div>`).join("");
   // 图像
   imgCache = {};
@@ -355,8 +371,9 @@ $("btnSample").addEventListener("click", async () => {
   try {
     const data = await api("/api/sample", { method: "POST" });
     await refresh(data);
-    msg("ok", "已载入样图。建议流程：先登记条带（如第 1–64 行），再在条带下方框选强制黑/白，" +
-      "观察误差扩散如何波及条带并触发拒绝；在条带影响区之外改色则可正常换稿。");
+    msg("ok", "已载入样图。可按左侧「先下后上改色 · 演示步骤」操作：先在图下方改色换稿，" +
+      "再登记第 33–40 行条带并在其下方偏上位置改色，验证连续续算不再误报；" +
+      "在条带内部改色仍会被正确拒绝。");
     view = "out"; await drawView();
   } catch (err) { msg("bad", err.message); }
 });
